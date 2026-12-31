@@ -193,8 +193,11 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 		if (wParam == g_deviceFlyoutActivityMessage && g_deviceFlyoutActivityMessage
 			&& g_xamlDeviceFlyout && g_app.deviceFlyoutVisible && !IsStopping()) {
 			g_deviceFlyoutMotion.reopenAfterClose = false;
-			RecordDiagnostic(L"ui", L"device-flyout dismissed by outside interaction");
-			g_xamlDeviceFlyout.Hide();
+			// Raw input, the low-level hook and deactivation can report the same click.
+			if (!g_deviceFlyoutMotion.closing) {
+				RecordDiagnostic(L"ui", L"device-flyout dismissed by outside interaction");
+				g_xamlDeviceFlyout.Hide();
+			}
 		}
 		break;
 	case WM_TIMER:

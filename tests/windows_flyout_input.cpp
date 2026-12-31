@@ -68,10 +68,17 @@ int main(int argc, char** argv)
 	FlyoutInputHook hook;
 	for (int i = 0; i < 20; ++i) {
 		check(hook.Start(target, WM_APP + 10, WM_APP + 20), "start hook worker");
-		check(hook.WaitUntilReady(3000), "mouse and keyboard hooks install");
+		check(hook.WaitUntilReady(3000), "mouse and keyboard hooks and raw mouse sink install");
 		hook.Stop();
 		check(!hook.Active(), "stop detaches the active hook");
 	}
+	// Stop is asynchronous. The last worker must release its process-wide
+	// registration even when no subsequent opening replaces it.
+	UINT devices = 0;
+	auto deadline = GetTickCount64() + 3000;
+	while (GetRegisteredRawInputDevices(nullptr, &devices, sizeof(RAWINPUTDEVICE)) == 0 && devices && GetTickCount64() < deadline)
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	check(GetRegisteredRawInputDevices(nullptr, &devices, sizeof(RAWINPUTDEVICE)) == 0 && !devices, "raw mouse registration released after stop");
 
 	// Optional on an interactive desktop: tagged one-pixel movements return the
 	// cursor to its starting position. The observer is installed before the hook,

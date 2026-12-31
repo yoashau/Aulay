@@ -16,6 +16,7 @@ wndproc = extract('WndProc', (ROOT / 'Aulay.cpp').read_text(encoding='utf-8-sig'
 dismiss_branch = wndproc.split('\tcase WM_DISMISSDEVICEFLYOUT:\n', 1)[1].split('\tcase WM_TIMER:', 1)[0]
 timer_branch = wndproc.split('\tcase WM_TIMER:\n', 1)[1].split('\tcase WM_FINISHSHUTDOWN:', 1)[0]
 activity_branch = helpers['block'](wndproc, r'^\t\tif \(message >= WM_DEVICEFLYOUTACTIVITY_FIRST\b')
+mouse_branch = helpers['block'](wndproc, r'^\t\tif \(message >= WM_DEVICEFLYOUTMOUSE_FIRST\b')
 hook = (ROOT / 'FlyoutInputHook.hpp').read_text(encoding='utf-8-sig')
 hook = hook.replace('#pragma once', '').replace('#include <windows.h>', '').replace('#include <wil/resource.h>', '')
 # Expose the actual callbacks in this isolated harness; production stays private.
@@ -31,6 +32,7 @@ prefix = r'''
 #include <iostream>
 using HWND = void*;
 using HHOOK = void*;
+using HRAWINPUT = void*;
 using HWINEVENTHOOK = void*;
 using HMONITOR = void*;
 using HANDLE = void*;
@@ -52,6 +54,7 @@ constexpr UINT WM_RBUTTONDOWN = 0x204, WM_MBUTTONDOWN = 0x207, WM_XBUTTONDOWN = 
 constexpr UINT WM_NCLBUTTONDOWN = 0xa1, WM_NCRBUTTONDOWN = 0xa4;
 constexpr UINT WM_KEYDOWN = 0x100, WM_KEYUP = 0x101, WM_SYSKEYDOWN = 0x104, WM_SYSKEYUP = 0x105;
 constexpr UINT WM_TIMER = 0x113, WM_DISMISSDEVICEFLYOUT = 0x8004;
+constexpr UINT WM_DEVICEFLYOUTMOUSE_FIRST = 0x8100;
 constexpr UINT WM_DEVICEFLYOUTACTIVITY_FIRST = 0x9100, WM_DEVICEFLYOUTMOUSE_COUNT = 0x1000;
 constexpr int WH_MOUSE_LL = 14, WH_KEYBOARD_LL = 13;
 constexpr DWORD EVENT_SYSTEM_FOREGROUND = 3;
@@ -61,7 +64,22 @@ struct POINT { LONG x, y; };
 struct RECT { LONG left, top, right, bottom; };
 struct MONITORINFO { DWORD cbSize; RECT rcMonitor; };
 struct MSLLHOOKSTRUCT { POINT pt; };
-struct MSG { UINT message; };
+struct MSG { UINT message; HWND hwnd; LPARAM lParam; POINT pt; };
+constexpr UINT WM_INPUT = 0xff, RID_INPUT = 1, RIM_TYPEMOUSE = 0, RIDEV_INPUTSINK = 256, RIDEV_REMOVE = 1;
+constexpr UINT RI_MOUSE_LEFT_BUTTON_DOWN = 1, RI_MOUSE_RIGHT_BUTTON_DOWN = 4, RI_MOUSE_MIDDLE_BUTTON_DOWN = 16;
+constexpr UINT RI_MOUSE_BUTTON_4_DOWN = 64, RI_MOUSE_BUTTON_5_DOWN = 256;
+struct RAWINPUTDEVICE { unsigned short page, usage; DWORD dwFlags; HWND hwndTarget; };
+struct RAWINPUTHEADER { DWORD dwType; };
+struct RAWINPUT { RAWINPUTHEADER header; struct { struct { unsigned short usButtonFlags; } mouse; } data; };
+UINT GetRawInputData(HRAWINPUT handle, UINT, RAWINPUT* input, UINT*, UINT) {
+    if (!handle) return UINT(-1);
+    *input = *static_cast<RAWINPUT*>(handle);
+    return sizeof(*input);
+}
+constexpr HWND HWND_MESSAGE = nullptr;
+HWND CreateWindowExW(DWORD, const wchar_t*, const wchar_t*, DWORD, int, int, int, int, HWND, void*, void*, void*) { return nullptr; }
+bool RegisterRawInputDevices(RAWINPUTDEVICE*, UINT, UINT) { return false; }
+void DestroyWindow(HWND) {}
 struct Post { UINT message; WPARAM wParam; LPARAM lParam; };
 std::vector<Post> posts;
 HWND hwnd(int id) { return reinterpret_cast<HWND>(static_cast<uintptr_t>(id)); }
@@ -107,19 +125,24 @@ bool IsWindowVisible(HWND) { return visible; }
 bool IsIconic(HWND) { return iconic; }
 bool GetCursorPos(POINT* point) { *point = { 4, 5 }; return cursorValid; }
 HWND WindowFromPoint(POINT) { return hit; }
+int g_niid = 0;
+int Shell_NotifyIconGetRect(int*, RECT* rect) { *rect = { 10, 10, 30, 30 }; return 0; }
+bool SUCCEEDED(int hr) { return hr >= 0; }
+bool PtInRect(RECT* rect, POINT p) { return p.x >= rect->left && p.x < rect->right && p.y >= rect->top && p.y < rect->bottom; }
 HMONITOR MonitorFromWindow(HWND, UINT) { return hwnd(1); }
 bool GetWindowRect(HWND, RECT* rect) { *rect = bounds; return true; }
 bool GetMonitorInfoW(HMONITOR, MONITORINFO* info) { info->rcMonitor = monitorBounds; return true; }
 struct { bool deviceFlyoutVisible = true; } g_app;
 int hideRequests = 0;
 struct FakeFlyout { explicit operator bool() const { return true; } void Hide() { ++hideRequests; } } g_xamlDeviceFlyout;
-struct { bool reopenAfterClose = true; } g_deviceFlyoutMotion;
+struct { bool reopenAfterClose = true, closing = false; } g_deviceFlyoutMotion;
 bool IsStopping() { return isStopping; }
 bool IsRadioDeactivationGraceActive() { return radioGrace; }
 void RecordDiagnostic(wchar_t const*, wchar_t const*) {}
 int dismissals = 0;
 void DismissDeviceFlyoutFromHook() { ++dismissals; }
 UINT g_deviceFlyoutActivityMessage = WM_DEVICEFLYOUTACTIVITY_FIRST + 2;
+UINT g_deviceFlyoutMouseMessage = WM_DEVICEFLYOUTMOUSE_FIRST + 2;
 UINT_PTR timerArmed = 0;
 bool timerSucceeds = true;
 UINT_PTR SetTimer(HWND, UINT_PTR id, UINT, void*) { timerArmed = timerSucceeds ? id : 0; return timerArmed; }
@@ -134,7 +157,7 @@ int main() {
         ++count;
         if (!ok) { ++failures; std::cout << "FAIL " << name << '\n'; }
     };
-    constexpr UINT clickMessage = 101, activityMessage = 102;
+    const UINT clickMessage = g_deviceFlyoutMouseMessage, activityMessage = g_deviceFlyoutActivityMessage;
     auto state = std::make_shared<FlyoutInputHook::State>(hwnd(1), clickMessage, activityMessage);
     auto& owner = g_deviceFlyoutInputHook;
     owner.state = state;
@@ -253,6 +276,33 @@ int main() {
     timerSucceeds = false;
     DispatchInput(hwnd(1), activity, 0, 0);
     check(!state->movementPending && dismissals == 6, "timer failure releases the gate without closing the panel");
+
+    // The game stays foreground through radio grace. No hook, focus or motion
+    // notification reaches the app, only the raw mouse packet.
+    posts.clear();
+    RAWINPUT input {};
+    MSG raw { WM_INPUT, hwnd(6), reinterpret_cast<LPARAM>(&input), { -5, 23 } };
+    FlyoutInputHook::HandleRawMouse(*state, raw);
+    input.data.mouse.usButtonFlags = 2; // left button up
+    FlyoutInputHook::HandleRawMouse(*state, raw);
+    check(posts.empty(), "raw motion and release do not produce clicks");
+    input.data.mouse.usButtonFlags = RI_MOUSE_LEFT_BUTTON_DOWN;
+    FlyoutInputHook::HandleRawMouse(*state, raw);
+    check(posts.size() == 1 && posts[0].message == clickMessage
+        && static_cast<INT_PTR>(posts[0].wParam) == -5 && posts[0].lParam == 23,
+        "raw press forwards the queued position even if the game moved the cursor");
+    if (posts.empty()) return 1;
+    auto click = posts.front();
+    DispatchInput(hwnd(1), click.message, click.wParam, click.lParam);
+    hit = foreground;
+    DispatchInput(hwnd(1), click.message, 15, 15);
+    DispatchInput(hwnd(1), click.message - 1, click.wParam, click.lParam);
+    check(dismissals == 6, "panel, tray and stale raw clicks leave the flyout open");
+    DispatchInput(hwnd(1), click.message, click.wParam, click.lParam);
+    check(dismissals == 7, "raw click in the game dismisses without a focus change or hook");
+    g_deviceFlyoutMotion.closing = true;
+    DispatchInput(hwnd(1), WM_DISMISSDEVICEFLYOUT, activity, 0);
+    check(hideRequests == 1, "duplicate click does not restart a pending close");
     FlyoutInputHook::current = nullptr;
     std::cout << "FLYOUT_DISMISSAL checks=" << count << " failures=" << failures << '\n';
     return failures ? 1 : 0;
@@ -262,10 +312,10 @@ int main() {
 dispatch = ('LRESULT DispatchInput(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) {\n'
             'switch (message) {\ncase WM_DISMISSDEVICEFLYOUT:\n' + dismiss_branch
             + '\ncase WM_TIMER:\n' + timer_branch + '\ndefault:\n'
-            + activity_branch + '\nreturn -1;\n}\nreturn 0;\n}\n')
+            + mouse_branch + '\n' + activity_branch + '\nreturn -1;\n}\nreturn 0;\n}\n')
 source = prefix + '\n' + hook + '\nFlyoutInputHook g_deviceFlyoutInputHook;\n' + '\n'.join(
     extract(name, tray) for name in (
-        'IsFullscreenForegroundAtCursor', 'HandleDeviceFlyoutFullscreenMovement',
+        'HandleDeviceFlyoutMouseClick', 'IsFullscreenForegroundAtCursor', 'HandleDeviceFlyoutFullscreenMovement',
         'HandleDeviceFlyoutKeyboardActivity', 'DeviceFlyoutForegroundHook')) + '\n' + dispatch + '\n' + checks
 
 with tempfile.TemporaryDirectory(prefix='aulay-flyout-') as directory:

@@ -122,7 +122,9 @@ jobs:
         target_commitish: ${{ github.sha }}
         draft: true
         body: |
-          Fixed the device flyout remaining open when returning to a fullscreen game after connecting, while preserving protection against dismissal caused by Bluetooth resets. Input hooks and Bluetooth radio state operations run off the UI thread to keep input responsive.
+          Fixed an issue where clicking back into some borderless fullscreen games left the device panel open.
+
+          While the panel is open, Aulay also checks for mouse button presses through Windows Raw Input. This lets it detect outside clicks even when the game keeps focus and the usual mouse hook misses the click.
         fail_on_unmatched_files: true
         files: |
           x64/Release/Aulay64.exe
